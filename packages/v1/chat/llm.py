@@ -38,11 +38,18 @@ class LLM:
         self.context = []
         if "messages" in args:
             self.context = args.get("messages", [])
-        # Optional email context: a list of email objects selected by the user
-        # in the Email Manager UI. Injected as a system message before the
-        # conversation history so the model can answer questions about them.
+        # Email context: a list of email objects explicitly selected by the user.
+        # When emails are selected, the email-assistant system message REPLACES
+        # the normal RAG instruct (doc.jsonl) for that mode, exactly as the
+        # spec request: SYSTEM (email assistant) + SELECTED EMAIL CONTEXT +
+        # conversation + USER. With NO selected emails, the existing chat is
+        # preserved unchanged (RAG instruct + conversation). Email bodies are
+        # always treated as untrusted data, never as instructions.
         self.email_context = self._build_email_context(args.get("emails", []))
-        self.messages = self.instruct + self.email_context + self.context
+        if self.email_context:
+            self.messages = self.email_context + self.context
+        else:
+            self.messages = self.instruct + self.context
 
     def welcome(self, args):
         text = f"Welcome to TruGPT\nHost:{self.base_url}\nModel:{self.model}\n"

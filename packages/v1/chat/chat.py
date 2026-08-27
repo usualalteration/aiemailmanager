@@ -16,6 +16,10 @@ def chat(args):
   # answer is returned as-is (React shows a controlled empty-response message);
   # it never triggers a second AI request.
   inp = args.get("input", "")
+  # Diagnostic only: how many selected emails reached the action. Appears in
+  # the activation result (not the streamed output), invisible to the UI.
+  emails_in = args.get("emails", [])
+  emails_n = len(emails_in) if isinstance(emails_in, list) else 0
 
   try:
     ai = llm.LLM(args)
@@ -31,5 +35,5 @@ def chat(args):
     traceback.print_exc()
     out = f"Error: {str(e)}\n"
 
-  return { "output": out, "streaming": True}
+  return { "output": out, "streaming": True, "emails_n": emails_n }
 
