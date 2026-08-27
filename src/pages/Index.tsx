@@ -7,7 +7,6 @@ import { marked } from "marked";
 import {
   Mail,
   RefreshCw,
-  ArrowLeft,
   Plus,
   X,
   Trash2,
@@ -30,6 +29,7 @@ interface Message {
   id: number;
   role: "user" | "assistant";
   content: string;
+  contextCount?: number;
 }
 
 interface EmailSummary {
@@ -79,19 +79,53 @@ async function unwrap(res: Response) {
   return raw;
 }
 
-const MAIL_LIST_API = "/api/my/v1/mail-list";
-const MAIL_READ_API = "/api/my/v1/mail-read";
-const CREDS_KEY = "aiemailmanager.imapCreds";
+const MAIL_LOGIN_API = "/api/my/v1/mail-login";
+const MAIL_ME_API = "/api/my/v1/mail-me";
+const MAIL_LOGOUT_API = "/api/my/v1/mail-logout";
+const EMAILS_API = "/api/my/v1/emails";
+const SESSION_KEY = "aiemailmanager.sessionToken";
+
+const authHeaders = (token: string) => ({
+  "Content-Type": "application/json",
+  Authorization: `Bearer ${token}`,
+});
+
+const normalizeEmailSummary = (raw: Record<string, unknown>, index: number): EmailSummary => ({
+  number: index + 1,
+  id: String(raw.uid ?? raw.id ?? ""),
+  date: String(raw.date ?? ""),
+  from: String(raw.from ?? ""),
+  senderName: String(raw.senderName ?? ""),
+  senderEmail: String(raw.senderEmail ?? ""),
+  subject: String(raw.subject ?? ""),
+  preview: String(raw.snippet ?? raw.preview ?? ""),
+  hasHtml: Boolean(raw.hasHtml),
+});
+
+const normalizeEmailFull = (raw: Record<string, unknown>): EmailFull => ({
+  id: String(raw.uid ?? raw.id ?? ""),
+  number: Number(raw.number ?? 0),
+  subject: String(raw.subject ?? ""),
+  from: String(raw.from ?? ""),
+  senderName: String(raw.senderName ?? ""),
+  senderEmail: String(raw.senderEmail ?? ""),
+  to: String(raw.to ?? ""),
+  date: String(raw.date ?? ""),
+  body: String(raw.text ?? raw.body ?? ""),
+  hasHtml: Boolean(raw.html ?? raw.hasHtml),
+});
 
 const Index = () => {
-  // ---- Auth state (IMAP credentials from the login screen) ----
-  const [creds, setCreds] = useState<ImapCreds | null>(null);
+  // The browser persists only the opaque Redis-backed session token.
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [mailboxUser, setMailboxUser] = useState("");
   const [bootState, setBootState] = useState<"checking" | "logged-out" | "logged-in">("checking");
   const [loginHost, setLoginHost] = useState("imap.gmail.com");
   const [loginUser, setLoginUser] = useState("");
   const [loginPass, setLoginPass] = useState("");
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [logoutLoading, setLogoutLoading] = useState(false);
 
   // ---- Chat state (preserved from existing app) ----
   const [messages, setMessages] = useState<Message[]>([]);
@@ -116,15 +150,13 @@ const Index = () => {
   const [emails, setEmails] = useState<EmailSummary[]>([]);
   const [loadingEmails, setLoadingEmails] = useState(false);
   const [emailError, setEmailError] = useState<string | null>(null);
-  const [openEmail, setOpenEmail] = useState<EmailFull | null>(null);
-  const [loadingOpen, setLoadingOpen] = useState(false);
   // Inbox selection (checkboxes), independent of context.
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   // Email context for the AI, maintained separately from chat messages.
   const [contextEmails, setContextEmails] = useState<ContextEmail[]>([]);
 
-  // ---- Mobile pane toggle (Inbox | Email | Chat) ----
-  const [mobilePane, setMobilePane] = useState<"inbox" | "email" | "chat">("inbox");
+  // ---- Mobile pane toggle (Inbox | Chat) ----
+  const [mobilePane, setMobilePane] = useState<"inbox" | "chat">("inbox");
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -134,64 +166,96 @@ const Index = () => {
     scrollToBottom();
   }, [messages]);
 
-  // ----- Email fetching (credential-per-request) -----
-  const fetchEmails = useCallback(async (c: ImapCreds): Promise<boolean> => {
+  const clearLocalSession = useCallback(() => {
+    sessionStorage.removeItem(SESSION_KEY);
+    setSessionToken(null);
+    setMailboxUser("");
+    setBootState("logged-out");
+    setEmails([]);
+    setSelectedIds(new Set());
+    setContextEmails([]);
+    setMessages([]);
+    setMobilePane("inbox");
+    welcomeShownRef.current = false;
+    isSendingRef.current = false;
+    setIsSending(false);
+  }, []);
+
+  // ----- Email fetching through the authenticated mailbox session -----
+  const fetchEmails = useCallback(async (token: string): Promise<boolean> => {
     setLoadingEmails(true);
     setEmailError(null);
     try {
-      const res = await fetch(MAIL_LIST_API, {
+      const res = await fetch(EMAILS_API, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...c, limit: 20 }),
+        headers: authHeaders(token),
+        body: JSON.stringify({ limit: 30 }),
       });
       const data = await unwrap(res);
       if (data && data.ok === false) {
+        if (data.logged_in === false) clearLocalSession();
+        else setEmailError(data.error || "Impossibile caricare la posta.");
         return false;
       }
       if (data && Array.isArray(data.emails)) {
-        setEmails(data.emails);
+        setEmails(
+          data.emails
+            .map((email: Record<string, unknown>, index: number) =>
+              normalizeEmailSummary(email, index)
+            )
+            .filter((email: EmailSummary) => email.id)
+        );
+        setSelectedIds(new Set());
         return true;
       }
+      setEmailError("La risposta della casella email non è valida.");
       return false;
-    } catch {
+    } catch (error) {
+      setEmailError(error instanceof Error ? error.message : "Errore di rete.");
       return false;
     } finally {
       setLoadingEmails(false);
     }
-  }, []);
+  }, [clearLocalSession]);
 
-  // ----- Auth boot: validate stored credentials by listing the inbox -----
+  // ----- Auth boot: validate the opaque token before protected UI renders -----
   useEffect(() => {
-    const stored = sessionStorage.getItem(CREDS_KEY);
-    if (!stored) {
+    const storedToken = sessionStorage.getItem(SESSION_KEY);
+    if (!storedToken) {
       setBootState("logged-out");
       return;
     }
-    let parsed: ImapCreds | null = null;
-    try {
-      parsed = JSON.parse(stored);
-    } catch {
-      parsed = null;
-    }
-    if (!parsed || !parsed.username || !parsed.password) {
-      sessionStorage.removeItem(CREDS_KEY);
-      setBootState("logged-out");
-      return;
-    }
-    setCreds(parsed);
-    setBootState("checking");
+
+    let active = true;
     (async () => {
-      const ok = await fetchEmails(parsed!);
-      if (ok) {
-        setBootState("logged-in");
-      } else {
-        sessionStorage.removeItem(CREDS_KEY);
-        setCreds(null);
+      try {
+        const res = await fetch(MAIL_ME_API, {
+          method: "POST",
+          headers: authHeaders(storedToken),
+          body: JSON.stringify({ token: storedToken }),
+        });
+        const data = await unwrap(res);
+        if (!active) return;
+        if (data?.ok && data?.logged_in) {
+          setSessionToken(storedToken);
+          setMailboxUser(String(data.username || ""));
+          setBootState("logged-in");
+          void fetchEmails(storedToken);
+          return;
+        }
+      } catch {
+        if (!active) return;
+      }
+      if (active) {
+        sessionStorage.removeItem(SESSION_KEY);
         setBootState("logged-out");
       }
     })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+
+    return () => {
+      active = false;
+    };
+  }, [fetchEmails]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -205,69 +269,87 @@ const Index = () => {
     }
     setLoginLoading(true);
     setLoginError(null);
-    const c: ImapCreds = { host, username, password };
-    const ok = await fetchEmails(c);
-    if (ok) {
-      sessionStorage.setItem(CREDS_KEY, JSON.stringify(c));
-      setCreds(c);
+    const credentials: ImapCreds = { host, username, password };
+    try {
+      const res = await fetch(MAIL_LOGIN_API, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(credentials),
+      });
+      const data = await unwrap(res);
+      if (!res.ok || !data?.ok || !data?.token) {
+        setLoginError(
+          data?.error ||
+            "Login IMAP fallito. Controlla le credenziali (per Gmail usa una password per app)."
+        );
+        return;
+      }
+
+      const token = String(data.token);
+      sessionStorage.setItem(SESSION_KEY, token);
+      setSessionToken(token);
+      setMailboxUser(String(data.username || username));
       setBootState("logged-in");
       setLoginPass("");
-      setLoginError(null);
       setContextEmails([]);
       setMessages([]);
-    } else {
-      setLoginError(
-        emailError ||
-          "Login IMAP fallito. Controlla le credenziali (per Gmail usa una password per app)."
-      );
+      await fetchEmails(token);
+    } catch (error) {
+      setLoginError(error instanceof Error ? error.message : "Errore di rete.");
+    } finally {
+      setLoginLoading(false);
     }
-    setLoginLoading(false);
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    if (!sessionToken || logoutLoading) return;
     if (abortControllerRef.current) abortControllerRef.current.abort();
-    sessionStorage.removeItem(CREDS_KEY);
-    setCreds(null);
-    setBootState("logged-out");
-    setEmails([]);
-    setOpenEmail(null);
-    setSelectedIds(new Set());
-    setContextEmails([]);
-    setMessages([]);
-    welcomeShownRef.current = false;
-    isSendingRef.current = false;
-    setIsSending(false);
+    setLogoutLoading(true);
+    try {
+      const res = await fetch(MAIL_LOGOUT_API, {
+        method: "POST",
+        headers: authHeaders(sessionToken),
+        body: JSON.stringify({ token: sessionToken }),
+      });
+      const data = await unwrap(res);
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || "Logout non riuscito.");
+      }
+      clearLocalSession();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Logout non riuscito.");
+    } finally {
+      setLogoutLoading(false);
+    }
   };
 
   const refreshEmails = () => {
-    if (creds) fetchEmails(creds);
+    if (sessionToken) void fetchEmails(sessionToken);
   };
 
   // ----- Email reader -----
-  const openEmailByNumber = async (em: EmailSummary) => {
-    if (!creds) return;
-    setLoadingOpen(true);
+  const readEmail = useCallback(async (uid: string): Promise<EmailFull | null> => {
+    if (!sessionToken) return null;
     try {
-      const res = await fetch(MAIL_READ_API, {
+      const res = await fetch(EMAILS_API, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...creds, number: em.number }),
+        headers: authHeaders(sessionToken),
+        body: JSON.stringify({ uid }),
       });
       const data = await unwrap(res);
       if (data && data.ok === false) {
-        toast.error(data.error || "Impossibile aprire l'email");
-        return;
+        if (data.logged_in === false) clearLocalSession();
+        throw new Error(data.error || "Impossibile aprire l'email");
       }
-      if (data && data.id) {
-        setOpenEmail(data);
-        setMobilePane("email");
+      if (data?.email) {
+        return normalizeEmailFull(data.email);
       }
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Errore di rete");
-    } finally {
-      setLoadingOpen(false);
+      throw new Error("La risposta dell'email non è valida.");
+    } catch (error) {
+      if (error instanceof Error) throw error;
+      throw new Error("Errore di rete");
     }
-  };
+  }, [clearLocalSession, sessionToken]);
 
   // ----- Email context management (separate from chat state) -----
   const addToContext = (email: EmailFull) => {
@@ -302,7 +384,6 @@ const Index = () => {
   };
 
   const addSummaryToContext = async (em: EmailSummary) => {
-    if (!creds) return;
     if (contextEmails.some((e) => e.id === em.id)) return;
     if (contextEmails.length >= CONTEXT_LIMIT) {
       toast.error(
@@ -311,26 +392,15 @@ const Index = () => {
       return;
     }
     try {
-      const res = await fetch(MAIL_READ_API, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...creds, number: em.number }),
-      });
-      const data = await unwrap(res);
-      if (data && data.ok === false) {
-        toast.error(data.error || "Impossibile aprire l'email");
-        return;
-      }
-      if (data && data.id) {
-        addEmailFullToContextWithFeedback(data);
-      }
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Errore di rete");
+      const email = await readEmail(em.id);
+      if (email) addEmailFullToContextWithFeedback(email);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Errore di rete");
     }
   };
 
   const addSelectedToContext = async () => {
-    if (!creds) return;
+    if (!sessionToken) return;
     const ids = Array.from(selectedIds);
     const toAdd = ids.filter((id) => !contextEmails.some((e) => e.id === id));
     if (toAdd.length === 0) {
@@ -348,36 +418,28 @@ const Index = () => {
     const overflow = toAdd.length > available;
     const summaries = emails.filter((e) => willAddIds.has(e.id));
 
-    let added = 0;
-    for (const em of summaries) {
-      try {
-        const res = await fetch(MAIL_READ_API, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ...creds, number: em.number }),
-        });
-        const data = await unwrap(res);
-        if (data && data.id) {
-          setContextEmails((prev) =>
-            prev.some((x) => x.id === data.id)
-              ? prev
-              : [
-                  ...prev,
-                  {
-                    id: data.id,
-                    subject: data.subject,
-                    from: data.from,
-                    date: data.date,
-                    body: data.body || "",
-                  },
-                ]
-          );
-          added += 1;
+    const results = await Promise.allSettled(summaries.map((email) => readEmail(email.id)));
+    const loaded = results
+      .filter((result): result is PromiseFulfilledResult<EmailFull | null> => result.status === "fulfilled")
+      .map((result) => result.value)
+      .filter((email): email is EmailFull => Boolean(email));
+
+    setContextEmails((prev) => {
+      const next = [...prev];
+      for (const email of loaded) {
+        if (!next.some((item) => item.id === email.id) && next.length < CONTEXT_LIMIT) {
+          next.push({
+            id: email.id,
+            subject: email.subject,
+            from: email.from,
+            date: email.date,
+            body: email.body || "",
+          });
         }
-      } catch {
-        // skip single failures
       }
-    }
+      return next;
+    });
+    const added = loaded.length;
 
     if (overflow) {
       toast.error(
@@ -436,6 +498,7 @@ const Index = () => {
         id: Date.now(),
         role: "user",
         content: userInput,
+        contextCount: contextEmails.length,
       };
       setMessages((prev) => [...prev, userMessage]);
     }
@@ -696,11 +759,12 @@ const Index = () => {
               variant="outline"
               size="sm"
               onClick={addSelectedToContext}
-              disabled={!creds}
+              disabled={!sessionToken}
               title="Aggiungi le email selezionate al contesto AI"
             >
               <Plus className="h-4 w-4" />
-              <span className="ml-1">Aggiungi ({selectedIds.size})</span>
+              <span className="ml-1 hidden xl:inline">Al contesto</span>
+              <span className="ml-1">({selectedIds.size})</span>
             </Button>
           )}
           <Button
@@ -708,6 +772,8 @@ const Index = () => {
             size="sm"
             onClick={refreshEmails}
             disabled={loadingEmails}
+            aria-label="Aggiorna posta in arrivo"
+            title="Aggiorna posta in arrivo"
           >
             <RefreshCw className={`h-4 w-4 ${loadingEmails ? "animate-spin" : ""}`} />
           </Button>
@@ -747,10 +813,7 @@ const Index = () => {
                   onChange={() => toggleSelect(em.id)}
                   aria-label={`Seleziona email: ${em.subject || em.id}`}
                 />
-                <div
-                  className="min-w-0 flex-1 cursor-pointer"
-                  onClick={() => openEmailByNumber(em)}
-                >
+                <div className="min-w-0 flex-1">
                   <div className="flex items-baseline justify-between gap-2">
                     <span className="truncate text-sm font-semibold text-foreground">
                       {em.senderName || em.senderEmail || em.from || "(senza mittente)"}
@@ -793,95 +856,20 @@ const Index = () => {
     </div>
   );
 
-  const renderEmailReader = () => (
-    <div className="flex h-full flex-col">
-      <div className="flex items-center gap-2 border-b px-4 py-3">
-        <Button variant="ghost" size="sm" onClick={() => { setOpenEmail(null); setMobilePane("inbox"); }}>
-          <ArrowLeft className="h-4 w-4" />
-        </Button>
-        <h2 className="flex-1 truncate text-sm font-semibold">
-          {openEmail?.subject || "(nessun oggetto)"}
-        </h2>
-        {openEmail && (
-          <Button
-            variant={isInContext(openEmail.id) ? "secondary" : "outline"}
-            size="sm"
-            onClick={() => addEmailFullToContextWithFeedback(openEmail)}
-            disabled={isInContext(openEmail.id)}
-          >
-            <Plus className="h-4 w-4" />
-            {isInContext(openEmail.id) ? "Nel contesto" : "Aggiungi al contesto"}
-          </Button>
-        )}
-      </div>
-
-      {loadingOpen && !openEmail && (
-        <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
-          Caricamento email…
-        </div>
-      )}
-
-      {openEmail && (
-        <div className="flex-1 overflow-y-auto p-4">
-          <div className="mb-4 space-y-1 border-b pb-3 text-sm">
-            <div>
-              <span className="text-muted-foreground">Da: </span>
-              {openEmail.senderName
-                ? `${openEmail.senderName} `
-                : ""}
-              {openEmail.senderEmail
-                ? `<${openEmail.senderEmail}>`
-                : openEmail.from || "(senza mittente)"}
-            </div>
-            {openEmail.to && (
-              <div>
-                <span className="text-muted-foreground">A: </span>
-                {openEmail.to}
-              </div>
-            )}
-            <div>
-              <span className="text-muted-foreground">Data: </span>
-              {openEmail.date || "—"}
-            </div>
-          </div>
-          {openEmail.body ? (
-            <pre className="whitespace-pre-wrap break-words font-sans text-sm leading-relaxed">
-              {openEmail.body}
-            </pre>
-          ) : (
-            <p className="text-sm text-muted-foreground">(nessun contenuto testuale)</p>
-          )}
-        </div>
-      )}
-    </div>
-  );
-
-  const renderReaderPlaceholder = () => (
-    <div className="flex h-full flex-col">
-      <div className="flex items-center border-b px-4 py-3">
-        <h2 className="text-sm font-semibold text-muted-foreground">Email</h2>
-      </div>
-      <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-muted-foreground">
-        <Mail className="h-8 w-8" />
-        <p className="text-sm">Seleziona un'email dalla inbox per leggerla qui.</p>
-      </div>
-    </div>
-  );
-
   const renderChat = () => (
     <div className="flex h-full flex-col bg-background">
       {/* Header */}
       <div className="flex items-center border-b px-4 py-3">
         <div className="flex items-center gap-2">
           <Button variant="outline" size="sm" onClick={handleReset} disabled={isSending}>
-            Reset
+            Nuova chat
           </Button>
           <Button variant="outline" size="sm" onClick={handleRAG} disabled={isSending}>
             RAG
           </Button>
         </div>
-        <h1 className="flex-1 text-center text-xl font-semibold text-foreground">
-          TruChat
+        <h1 className="flex-1 text-center text-lg font-semibold text-foreground">
+          Assistente email
         </h1>
         {contextEmails.length > 0 ? (
           <span
@@ -891,9 +879,6 @@ const Index = () => {
             Contesto: {contextEmails.length}
           </span>
         ) : null}
-        <Button variant="ghost" size="sm" onClick={handleLogout} title="Logout">
-          <LogOut className="h-4 w-4" />
-        </Button>
       </div>
 
       {/* Email context bar (compact removable chips: subject + sender).
@@ -961,8 +946,10 @@ const Index = () => {
         {messages.length === 0 ? (
           <div className="flex h-full items-center justify-center">
             <div className="text-center text-muted-foreground">
-              <p className="text-lg">Welcome to TruChat</p>
-              <p className="text-sm">Send a message to start the conversation</p>
+              <p className="text-lg">Come posso aiutarti?</p>
+              <p className="text-sm">
+                Seleziona una o più email come contesto, oppure avvia una chat normale.
+              </p>
             </div>
           </div>
         ) : (
@@ -989,7 +976,15 @@ const Index = () => {
                       }}
                     />
                   ) : (
-                    <p className="whitespace-pre-wrap">{message.content}</p>
+                    <div>
+                      {message.contextCount ? (
+                        <div className="mb-1 flex items-center justify-end gap-1 text-xs opacity-80">
+                          <Paperclip className="h-3 w-3" />
+                          {message.contextCount} email
+                        </div>
+                      ) : null}
+                      <p className="whitespace-pre-wrap">{message.content}</p>
+                    </div>
                   )}
                 </div>
               </div>
@@ -1022,7 +1017,11 @@ const Index = () => {
               type="text"
               id="chat-input"
               name="chat-input"
-              placeholder="Type your message..."
+              placeholder={
+                contextEmails.length > 0
+                  ? "Fai una domanda sulle email selezionate…"
+                  : "Scrivi un messaggio…"
+              }
               value={inputValue}
               onChange={(e) => setInputValue(e.target.value)}
               disabled={isSending}
@@ -1070,7 +1069,35 @@ const Index = () => {
 
   return (
     <div className="flex h-screen flex-col bg-background">
-      {/* Mobile navigation (below lg): Inbox | Email | Chat */}
+      <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b bg-card px-3 sm:px-4">
+        <div className="flex min-w-0 items-center gap-2">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-primary/10">
+            <Mail className="h-4 w-4 text-primary" />
+          </div>
+          <div className="min-w-0">
+            <p className="truncate text-sm font-semibold">AI Email Manager</p>
+            {mailboxUser && (
+              <p className="truncate text-xs text-muted-foreground">{mailboxUser}</p>
+            )}
+          </div>
+        </div>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={handleLogout}
+          disabled={logoutLoading}
+          aria-label="Esci dalla casella email"
+        >
+          {logoutLoading ? (
+            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+          ) : (
+            <LogOut className="mr-2 h-4 w-4" />
+          )}
+          Esci
+        </Button>
+      </header>
+
+      {/* Mobile navigation (below lg): Inbox | Chat */}
       <div className="flex border-b lg:hidden" role="tablist" aria-label="Navigazione">
         <button
           type="button"
@@ -1081,19 +1108,7 @@ const Index = () => {
           }`}
           onClick={() => setMobilePane("inbox")}
         >
-          <Inbox className="h-4 w-4" /> Inbox
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mobilePane === "email"}
-          disabled={!openEmail}
-          className={`flex flex-1 items-center justify-center gap-1.5 py-2.5 text-sm font-medium ${
-            mobilePane === "email" ? "bg-muted text-foreground" : "text-muted-foreground"
-          } ${!openEmail ? "cursor-not-allowed opacity-50" : ""}`}
-          onClick={() => openEmail && setMobilePane("email")}
-        >
-          <Mail className="h-4 w-4" /> Email
+          <Inbox className="h-4 w-4" /> Posta
         </button>
         <button
           type="button"
@@ -1113,24 +1128,15 @@ const Index = () => {
         </button>
       </div>
 
-      {/* Three-pane layout: Inbox | Reader | Chat (desktop lg+); single pane on smaller screens */}
+      {/* Two-pane layout: Inbox | Chat (desktop lg+); single pane on smaller screens */}
       <div className="flex flex-1 overflow-hidden">
         {/* Inbox pane */}
         <div
           className={`${
             mobilePane === "inbox" ? "flex" : "hidden"
-          } w-full flex-col border-r lg:flex lg:w-80 lg:flex-shrink-0 xl:w-96`}
+          } w-full flex-col border-r lg:flex lg:w-[26rem] lg:flex-shrink-0 xl:w-[30rem]`}
         >
           {renderEmailList()}
-        </div>
-
-        {/* Reader pane */}
-        <div
-          className={`${
-            mobilePane === "email" ? "flex" : "hidden"
-          } w-full flex-col border-r lg:flex lg:min-w-0 lg:flex-1`}
-        >
-          {openEmail ? renderEmailReader() : renderReaderPlaceholder()}
         </div>
 
         {/* Chat pane */}
