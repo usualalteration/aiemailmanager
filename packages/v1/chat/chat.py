@@ -9,6 +9,12 @@ def dump(args):
           print(f"{key}: {args[key]}")
 
 def chat(args):
+  # Exactly ONE model request per invocation (see llm.LLM.ask -> a single
+  # chat.completions.create). No while/loop, no recursion, no agentic
+  # continuation, no retry on the model's semantic output. Welcome (input="")
+  # and RAG (input="@") are static and never call the model. An empty model
+  # answer is returned as-is (React shows a controlled empty-response message);
+  # it never triggers a second AI request.
   inp = args.get("input", "")
 
   try:
